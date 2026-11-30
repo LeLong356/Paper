@@ -32,7 +32,9 @@ module softmax_row_max #(
     logic [COUNT_WIDTH-1:0] received_count;
     logic [COUNT_WIDTH-1:0] subtract_count;
 
-    logic read_row = state == READ_ROW || (state == SUBTRACT && subtract_count != last_index);
+    logic read_row;
+    assign read_row = (state == READ_ROW) ||
+                      (state == SUBTRACT && subtract_count != last_index);
     always_ff @(posedge clk) begin
         if (state == RECEIVE)
             read_addr <= '0;
