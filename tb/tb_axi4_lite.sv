@@ -8,7 +8,13 @@ module tb_axi4_lite;
     logic [1:0] write_resp, read_resp;
     axi4_lite_if m(clk, rst_n), s(clk, rst_n);
     axi4_lite_master master(.bus(m), .*);
-    axi4_lite_slave slave(.bus(s));
+    logic softmax_ready = 1;
+    logic softmax_done = 0;
+    logic softmax_start;
+    logic [5:0] softmax_row_length;
+    int start_count;
+    always @(posedge clk) if (rst_n && softmax_start) start_count++;
+    axi4_lite_slave slave(.bus(s), .softmax_ready, .softmax_done, .softmax_start, .softmax_row_length, .buffer_read_index(6'd0), .buffer_read_data(), .result_valid(1'b0), .result_index(6'd0), .result_data(8'sd0));
 
     // Gates model independent delays; each channel handshakes at both ends together.
     bit allow_aw, allow_w, allow_b, allow_ar, allow_r;
@@ -99,8 +105,71 @@ module tb_axi4_lite;
             read_word(4, expected_word, 0);
         end
         write_word(5, 0, 15, 2, 1); read_word(5, 0, 2);
-        write_word(128, 0, 15, 2, 2); read_word(128, 0, 2);
+        write_word(132, 0, 15, 2, 2); read_word(132, 4, 0);
         read_word(4, expected_word, 0); read_word(0, 100, 0);
+        read_word(136, 0, 0);
+        write_word(128, 1, 1, 2, 0); // Unconfigured length.
+        if (start_count != 0) $fatal(1,"invalid start");
+        write_word(136, 4, 1, 0, 1);
+        read_word(136, 4, 0);
+        write_word(128, 1, 2, 0, 2); // Low byte is disabled.
+        if (start_count != 0) $fatal(1,"masked start");
+        write_word(128, 1, 1, 0, 0);
+        if (start_count != 1 || softmax_row_length != 4 || softmax_start)
+            $fatal(1,"start pulse or length");
+        softmax_ready=0;
+        read_word(132, 1, 0);
+        write_word(136, 32, 15, 0, 1);
+        if (softmax_row_length != 4) $fatal(1,"active length changed");
+        write_word(128, 1, 1, 2, 2);
+        if (start_count != 1) $fatal(1,"busy start");
+        read_word(132, 1, 0); // Rejected START leaves BUSY unchanged.
+        softmax_done=1;
+        @(negedge clk); softmax_done=0;
+        read_word(132, 2, 0);
+        read_word(132, 2, 0); // Reading does not clear DONE.
+        write_word(132, 0, 15, 2, 0);
+        read_word(132, 2, 0); // STATUS is read-only.
+        softmax_ready=1;
+        read_word(132, 6, 0);
+        write_word(128, 1, 1, 0, 1);
+        if (start_count != 2 || softmax_row_length != 32) $fatal(1,"second start");
+        read_word(132, 5, 0); // New START clears DONE and sets BUSY.
+        write_word(136, 0, 15, 2, 0);
+        write_word(136, 33, 15, 2, 1);
+        write_word(136, 32'h00000100, 2, 2, 2);
+        write_word(136, 0, 0, 0, 0); // No enabled bytes: no-op.
+        read_word(136, 32, 0);
+        read_word(128, 0, 0);
+        // Hold an old STATUS snapshot while the core completes.
+        allow_ar=1; allow_r=0; read_addr=132; read_req=1;
+        @(negedge clk); read_req=0;
+        wait(s.rvalid); @(negedge clk);
+        if (s.rdata !== 5) $fatal(1,"STATUS snapshot");
+        softmax_done=1;
+        @(negedge clk); softmax_done=0;
+        repeat (3) begin
+            @(negedge clk);
+            if (!s.rvalid || s.rdata !== 5) $fatal(1,"STATUS changed under backpressure");
+        end
+        allow_r=1;
+        wait(read_done); @(negedge clk);
+        if (read_data !== 5) $fatal(1,"snapshot delivery");
+        @(negedge clk);
+        read_word(132, 6, 0);
+        // Simultaneous completion and accepted START: new operation wins.
+        fork
+            write_word(128, 1, 1, 0, 0);
+            begin
+                wait(slave.have_aw && slave.have_w);
+                @(negedge clk); softmax_done=1;
+                @(negedge clk); softmax_done=0;
+            end
+        join
+        read_word(132, 5, 0);
+        rst_n=0;
+        @(negedge clk); rst_n=1;
+        read_word(132, 4, 0); // Reset clears BUSY and DONE; READY is live.
         $display("PASS: %0d writes, %0d reads", b_count, r_count);
         $finish;
     end
