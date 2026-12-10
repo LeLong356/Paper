@@ -1,9 +1,10 @@
 import mul_accel_pkg::* ;
 
-module grid_mac
+module grid_mac_512dsp
 #(parameter int TILE = DEFAULT_TILE)(
     input  logic clk, rst_n,
     input  logic valid_in,
+    input  logic clear, // Synchronous transaction flush.
     input  logic signed [DTYPEIN -1:0] A [TILE],
     input  logic signed [DTYPEIN -1:0] B [TILE],
     output logic valid_out,
@@ -49,11 +50,12 @@ module grid_mac
         end
     endgenerate
 
-    // ---------------- per-slice: multiply (stage 2) and fix-up (stage 3) ----------------
+    // Two registered stages; lane correction is combinational after stage 2.
     generate
         for (j = 0; j < TILE; j++) begin : g_slice_row
             for (k = 0; k < TILE; k = k + 2) begin : g_slice
                 // stage 2: unsigned x unsigned packed multiply (the DSP op)
+                (* use_dsp = "yes" *)
                 logic [DTYPEOUT-1:0] dsp_out ;
                 always_ff @(posedge clk) begin
                     dsp_out <= r1_abs[j] * pack24[k/2] ;
@@ -65,7 +67,7 @@ module grid_mac
                 always_comb begin
                     lane0 = {1'b0, dsp_out[2*DTYPEIN-1:0]} ;
                     lane1 = {1'b0, dsp_out[4*DTYPEIN-1:2*DTYPEIN]} ;
-                    corr  = {2'b0, r2_abs[j], 7'b0} ;          // |A| * 128
+                    corr  = {2'b0, r2_abs[j], {(DTYPEIN-1){1'b0}}} ;
                     x0 = r2_sign[j] ? corr  : lane0 ;
                     y0 = r2_sign[j] ? lane0 : corr ;
                     x1 = r2_sign[j] ? corr  : lane1 ;
@@ -77,10 +79,12 @@ module grid_mac
         end
     endgenerate
 
-    // valid_out: valid_in delayed by exactly 3 cycles (shared control).
+    // valid_out follows the two registered data stages.
     logic vo_d1 ;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            vo_d1 <= 1'b0 ; valid_out <= 1'b0 ;
+        end else if (clear) begin
             vo_d1 <= 1'b0 ; valid_out <= 1'b0 ;
         end else begin
             vo_d1 <= valid_in ; valid_out <= vo_d1 ;
@@ -88,108 +92,184 @@ module grid_mac
     end
 endmodule
 
-module Gemm
+// One registered multiply and accumulator per output element.
+// Synchronous data resets permit DSP M/P register absorption.
+// Pipelined 2 stage, one for computation and one for data routed
+module grid_mac_1024dsp
 #(parameter int TILE = DEFAULT_TILE)(
-    input  logic clk, rst_n,
-    input  logic start,
-    input  logic signed [DTYPEIN -1:0] locala [TILE][TILE],
-    input  logic signed [DTYPEIN -1:0] localb [TILE][TILE],
-    output logic signed [DTYPEOUT-1:0] localc[TILE][TILE],
-    output logic busy,
-    output logic done
+    input logic clk, rst_n,
+    input logic clear,
+    input logic valid_in,
+    input logic signed [DTYPEIN-1:0] A [TILE],
+    input logic signed [DTYPEIN-1:0] B [TILE],
+    output logic valid_out,
+    output logic signed [DTYPEOUT-1:0] C_out [TILE][TILE]
 );
-    logic signed [DTYPEOUT-1:0] prev_c [TILE][TILE] ;
-    logic signed [DTYPEOUT-1:0] prev_c_next [TILE][TILE] ;
-    logic signed [DTYPEIN-1:0] A [TILE] ;
-    logic signed [DTYPEIN-1:0] B [TILE] ;
-    logic signed [DTYPEOUT-1:0] C_out [TILE][TILE] ;
-    logic running, issuing ;
-    logic mac_valid_in, mac_valid_out ;
-    logic [$clog2(TILE)-1:0] k, k_acc ;
-
-    grid_mac #(
-        .TILE(TILE)
-    ) PE (
-        .clk(clk), .rst_n(rst_n),
-        .valid_in(mac_valid_in),
-        .A(A), .B(B),
-        .valid_out(mac_valid_out),
-        .C_out(C_out)
-    );
-
-    logic signed [DTYPEOUT-1:0] zero_c [TILE][TILE] ;
-    always_comb begin
-        for (int i = 0; i < TILE; i++)
-            for (int j = 0; j < TILE; j++) zero_c[i][j] = '0 ;
-    end
-
-    // The only feedback loop in the whole compute path: one 32-bit add.
-    always_comb begin
-        for (int i = 0; i < TILE; i++)
-            for (int j = 0; j < TILE; j++)
-                prev_c_next[i][j] = prev_c[i][j] + C_out[i][j] ;
-    end
-
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            k <= '0 ;
-            k_acc <= '0 ;
-            issuing <= 1'b0 ;
-            running <= 1'b0 ;
-            done <= 1'b0 ;
-            mac_valid_in <= 1'b0 ;
-            for (int i = 0; i < TILE; i++) begin A[i] <= '0 ; B[i] <= '0 ; end
-            prev_c <= zero_c ;
-        end else begin
-            done         <= 1'b0 ;
-            mac_valid_in <= 1'b0 ;
-
-            if (start) begin
-                k       <= 'b0 ;
-                k_acc   <= 'b0 ;
-                running <= 1'b1 ;
-                issuing <= 1'b1 ;
-                for (int i = 0; i < TILE; i++) begin
-                    A[i] <= locala[i][0] ;
-                    B[i] <= localb[0][i] ;
-                end
-                mac_valid_in <= 1'b1 ;       // issue k=0
-                prev_c       <= zero_c ;     // clear once here, so the loop below is a bare add
-            end
-            else if (running) begin
-                // issue a NEW column/row EVERY cycle until all TILE are in flight
-                if (issuing) begin
-                    if (k < TILE-1) begin
-                        k <= k + 1'b1 ;
-                        for (int i = 0; i < TILE; i++) begin
-                            A[i] <= locala[i][k+1] ;
-                            B[i] <= localb[k+1][i] ;
-                        end
-                        mac_valid_in <= 1'b1 ;
+    generate
+        for (genvar i = 0; i < TILE; i++) begin : g_row
+            for (genvar j = 0; j < TILE; j++) begin : g_col
+                (* use_dsp = "yes" *) logic signed [DTYPEOUT-1:0] acc;
+                always_ff @(posedge clk) begin
+                    if (!rst_n || clear) begin
+                        acc <= '0;
+                        valid_out <= 1'b0 ;
                     end else begin
-                        issuing <= 1'b0 ;
+                        valid_out <= valid_in ;
+                        if(valid_in) acc <= acc + A[i] * B[j] ;
+                        if(valid_out) C_out[i][j] <= acc ;
                     end
                 end
+            end
+        end
+    endgenerate
+endmodule
 
-                // accumulate each result the cycle it lands
+// module grid_mac_1024dsp
+// #(parameter int TILE = DEFAULT_TILE)(
+//     input logic clk, rst_n,
+//     input logic clear,
+//     input logic valid_in,
+//     input logic signed [DTYPEIN-1:0] A [TILE],
+//     input logic signed [DTYPEIN-1:0] B [TILE],
+//     output logic valid_out,
+//     output wire signed [DTYPEOUT-1:0] C_out [TILE][TILE]
+// );
+//     always_ff @(posedge clk, negedge rst_n) begin
+//         if(!rst_n) valid_out <= 1'b0 ;
+//         else valid_out <= valid_in ;
+//     end
+
+//     generate
+//         for (genvar i = 0; i < TILE; i++) begin : g_row
+//             for (genvar j = 0; j < TILE; j++) begin : g_col
+//                 (* use_dsp = "yes" *) logic signed [2*DTYPEIN-1:0] product;
+//                 (* use_dsp = "yes" *) logic signed [DTYPEOUT-1:0] acc;
+//                 always_ff @(posedge clk) begin
+//                     if (!rst_n || clear)
+//                         acc <= '0;
+//                     else if (valid_out) acc <= acc + product;
+//                     product <= A[i] * B[j] ;
+//                 end
+//                 assign C_out[i][j] = acc;
+//             end
+//         end
+//     endgenerate
+// endmodule
+
+module Gemm #(
+    parameter int TILE = DEFAULT_TILE,
+    parameter int VERSION = 0 // 0: 1024 dsp used ; 1: 512 dsp used
+)(
+    input logic clk, rst_n,
+    input logic start,
+    input logic signed [DTYPEIN-1:0] locala [TILE][TILE],
+    input logic signed [DTYPEIN-1:0] localb [TILE][TILE],
+    output wire signed [DTYPEOUT-1:0] localc [TILE][TILE],
+    output wire busy,
+    output logic done
+);
+    localparam int KW = (TILE > 1) ? $clog2(TILE) : 1;
+    logic signed [DTYPEIN-1:0] A [TILE], B [TILE];
+    wire signed [DTYPEOUT-1:0] C_out [TILE][TILE];
+    logic running, issuing;
+    logic mac_valid_in;
+    wire mac_valid_out;
+    logic [KW-1:0] k, k_acc;
+
+    generate
+        if (VERSION == 0) begin : g_1024dsp
+            grid_mac_1024dsp #(.TILE(TILE)) PE (
+                .clk(clk), .rst_n(rst_n), .clear(start),
+                .valid_in(mac_valid_in), .A(A), .B(B),
+                .valid_out(mac_valid_out), .C_out(C_out)
+            );
+            // The core already accumulates: do not add its partial sums again.
+            assign localc = C_out;
+        end else begin : g_512dsp
+            grid_mac_512dsp #(.TILE(TILE)) PE (
+                .clk(clk), .rst_n(rst_n), .clear(start),
+                .valid_in(mac_valid_in), .A(A), .B(B),
+                .valid_out(mac_valid_out), .C_out(C_out)
+            );
+            logic signed [DTYPEOUT-1:0] c_acc [TILE][TILE];
+            always_ff @(posedge clk) begin
+                if (!rst_n || start) begin
+                    for (int i = 0; i < TILE; i++)
+                        for (int j = 0; j < TILE; j++)
+                            c_acc[i][j] <= '0;
+                end else if (running && mac_valid_out) begin
+                    for (int i = 0; i < TILE; i++)
+                        for (int j = 0; j < TILE; j++)
+                            c_acc[i][j] <= c_acc[i][j] + C_out[i][j];
+                end
+            end
+            assign localc = c_acc;
+        end
+    endgenerate
+
+    // Datapath inputs need no reset: validity masks stale/uninitialized data.
+    // Keep them out of the asynchronous control-reset process for DSP packing.
+    always_ff @(posedge clk) begin
+        if (rst_n) begin
+            if (start) begin
+                for (int i = 0; i < TILE; i++) begin
+                    A[i] <= locala[i][0];
+                    B[i] <= localb[0][i];
+                end
+            end else if (running && issuing && k < TILE-1) begin
+                for (int i = 0; i < TILE; i++) begin
+                    A[i] <= locala[i][k+1];
+                    B[i] <= localb[k+1][i];
+                end
+            end
+        end
+    end
+
+    // start has priority, including while busy: restart and flush the old job.
+    // Inputs must remain stable throughout issue. localc is final when done=1.
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            k <= '0;
+            k_acc <= '0;
+            issuing <= 1'b0;
+            running <= 1'b0;
+            done <= 1'b0;
+            mac_valid_in <= 1'b0;
+        end else begin
+            done <= 1'b0;
+            mac_valid_in <= 1'b0;
+            if (start) begin
+                k <= '0;
+                k_acc <= '0;
+                running <= 1'b1;
+                issuing <= 1'b1;
+                mac_valid_in <= 1'b1;
+            end else if (running) begin
+                if (issuing) begin
+                    if (k < TILE-1) begin
+                        k <= k + 1'b1;
+                        mac_valid_in <= 1'b1;
+                    end else begin
+                        issuing <= 1'b0;
+                    end
+                end
                 if (mac_valid_out) begin
-                    prev_c <= prev_c_next ;
-                    k_acc  <= k_acc + 1'b1 ;
+                    k_acc <= k_acc + 1'b1;
                     if (k_acc == TILE-1) begin
-                        running <= 1'b0 ;
-                        done    <= 1'b1 ;
+                        running <= 1'b0;
+                        done <= 1'b1;
                     end
                 end
             end
         end
     end
-    assign localc = prev_c ;
-    assign busy   = running ;
+    assign busy = running;
 
-    logic [5:0] cycles_counter ;
-    always_ff @(posedge clk, negedge rst_n) begin
-        if(!rst_n) cycles_counter <= 'b0 ;
-        else if(start | running) cycles_counter <= cycles_counter + 1 ;
+    int cycle_counter ;
+    always_ff @(posedge clk) begin
+        if(!rst_n || start) cycle_counter <= 'b0 ;
+        else if(running) cycle_counter <= cycle_counter +1 ;
     end
 endmodule
+
 

@@ -21,16 +21,17 @@ module Accumulate_control #(
     output logic top_system_done
 );
 
-logic [$clog2(TILE)-1:0] k ;
-logic running ;
-logic pre_done ;
-always_ff @(posedge clk, negedge rst_n)
+    logic [$clog2(TILE)-1:0] k ;
+    logic running ;
+    logic pre_done ;
+    always_ff @(posedge clk)
     begin
         if(!rst_n)
         begin
             k <= 'b0 ;
             running <= 'b0 ;
             wen <= 1'b0 ;
+            addr <= 'b0 ;
             pre_done <= 1'b0 ;
         end
         else
@@ -69,6 +70,7 @@ always_ff @(posedge clk, negedge rst_n)
             for(int i=0 ; i<TILE ; i++) begin
                 for(int j=0 ; j<TILE ; j++) acc_localc[i][j] <= 'b0 ;
             end
+            wdata <= 'b0 ;
         end
         else begin
             for(int i=0 ; i<TILE ; i++) begin
@@ -82,9 +84,12 @@ always_ff @(posedge clk, negedge rst_n)
 
     assign wb_ready = !running ;
 
+
+
     // Done signal is delayed 1 cycle by k reached TILE-1
     always_ff @(posedge clk, negedge rst_n) begin
         if(!rst_n) top_system_done <= 1'b0 ;
         else top_system_done <= pre_done ;
     end
 endmodule
+

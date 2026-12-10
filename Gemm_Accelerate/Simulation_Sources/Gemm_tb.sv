@@ -6,16 +6,6 @@ localparam int TILE = 32 ;
 localparam int DTYPEIN = 8 ;
 localparam int DTYPEOUT = 32 ;
 
-localparam int N = 64 ;
-localparam int K = 768 ;
-localparam int M = 256 ;
-localparam int N_TILE = N/TILE ;
-localparam int K_TILE = K/TILE ;
-localparam int M_TILE = M/TILE ;
-localparam int A_DEPTH = N * K_TILE ;
-localparam int B_DEPTH = K * M_TILE ;
-localparam int C_DEPTH = N * M_TILE ;
-
 logic clk, rst_n ;
 logic start, busy, done ;
 logic valid_in, valid_out ;
@@ -35,17 +25,22 @@ logic [DTYPEOUT-1:0] expected_small_c [TILE][TILE] ;
 
 logic [DTYPEOUT-1:0] load_expected_small_c [TILE*TILE];
 
-grid_mac mac_dut(
+// Change the name of module to change test (test 1024 or 512)
+grid_mac_1024dsp mac_dut(
     .clk(clk),
     .rst_n(rst_n),
     .valid_in(valid_in),
+    .clear(start),
     .A(small_a),
     .B(small_b),
     .C_out(small_c),
     .valid_out(valid_out)
 );
 
-Gemm gemm_dut (
+Gemm #(
+    .TILE(TILE),
+    .VERSION(0)
+) gemm_dut (
     .clk(clk),
     .rst_n(rst_n),
     .start(start),
@@ -68,8 +63,8 @@ task automatic reset() ;
 endtask
 
 task automatic small_matrix_test() ;
-    reset() ;
-    valid_in <= 1'b1 ;
+    reset() ; start <= 1'b1 ; clock(1) ;
+    start <= 1'b0 ; valid_in <= 1'b1 ;
     $readmemh("small_a.hex", small_a) ;
     $readmemh("small_b.hex", small_b) ;
     $readmemh("small_c.hex", load_expected_small_c) ;
@@ -109,7 +104,7 @@ task automatic Gemm_test() ;
         $display("SUCCESS") ;
     else $error("Multiplication error!");
 
-    $display("Clock cycles: %d", gemm_dut.cycles_counter) ;
+    $display("Clock cycles: %d", gemm_dut.cycle_counter) ;
 endtask
 
 initial begin

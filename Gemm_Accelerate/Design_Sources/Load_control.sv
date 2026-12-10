@@ -32,12 +32,15 @@ module Load_control #(
     logic [$clog2(N_TILE)-1:0] cp_n_cur ; // save current check point when in WAIT state
     logic [$clog2(M_TILE)-1:0] cp_m_cur ; // save current check point when in WAIT state
 
-    always_ff @(posedge clk, negedge rst_n) begin
+    always_ff @(posedge clk) begin
         if (!rst_n) begin
             cp_n <= 0 ;
             cp_k <= 0 ;
             cp_m <= 0 ;
+            cp_n_cur <= 0 ;
+            cp_m_cur <= 0 ;
             cp_tile <= 0 ;
+            write_bram <= 1'b0 ;
             load_state <= IDLE ;
         end else begin
             unique case (load_state)
@@ -46,6 +49,7 @@ module Load_control #(
                     cp_k <= 0 ;
                     cp_m <= 0 ;
                     cp_tile <= 0 ;
+                    write_bram <= 1'b0 ;
                     load_state <= (start)? LOAD : load_state ;
                 end
                 LOAD: begin
