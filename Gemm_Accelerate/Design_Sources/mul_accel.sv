@@ -9,9 +9,10 @@ module BRAM #(
    input  logic [$clog2(DEPTH)-1:0] address,
    input  logic wenable,
    input  logic renable,
-   input  logic [DWIDTH:0] data_in,
-   output logic [DWIDTH:0] data_out
+   input  logic [DWIDTH-1:0] data_in,
+   output logic [DWIDTH-1:0] data_out
 );
+   (* ram_style = "block" *)
    logic [DWIDTH-1:0] mem [DEPTH] ;
    always_ff @(posedge clk)
    begin
@@ -43,7 +44,7 @@ module mul_accel
 
    input  logic c_renable,
    input  logic [$clog2(N*(M/TILE))-1:0] c_rd_addr,
-   input  logic [TILE*DTYPEOUT-1:0] c_rdata
+   output logic [TILE*DTYPEOUT-1:0] c_rdata
 );
    localparam int N_TILE = N / TILE ;
    localparam int K_TILE = K / TILE ;
@@ -72,8 +73,8 @@ module mul_accel
    ) A_bram (
       .clk(clk),
       .address((load_state == IDLE)? a_wr_addr : a_rd_addr),
-      .wenable((load_state == IDLE)? a_wenable : 'b0),
-      .renable((load_state == IDLE)? 'b0 : renable),
+      .wenable((load_state == IDLE)? a_wenable : 1'b0),
+      .renable((load_state == IDLE)? 1'b0 : renable),
       .data_in(a_wdata),
       .data_out(a_rdata)
    );
@@ -84,8 +85,8 @@ module mul_accel
    ) B_bram (
       .clk(clk),
       .address((load_state == IDLE)? b_wr_addr : b_rd_addr),
-      .wenable((load_state == IDLE)? b_wenable : 'b0),
-      .renable((load_state == IDLE)? 'b0 : renable),
+      .wenable((load_state == IDLE)? b_wenable : 1'b0),
+      .renable((load_state == IDLE)? 1'b0 : renable),
       .data_in(b_wdata),
       .data_out(b_rdata)
    );
@@ -110,9 +111,9 @@ module mul_accel
    logic [$clog2(N_TILE)-1:0] l_cp_n ;
    logic [$clog2(M_TILE)-1:0] l_cp_m ;
    // Compute side of pipeline
-   logic [DTYPEIN -1:0] c_locala [TILE][TILE] ;
-   logic [DTYPEIN -1:0] c_localb [TILE][TILE] ;
-   logic [DTYPEOUT-1:0] c_localc [TILE][TILE] ;
+   logic signed [DTYPEIN -1:0] c_locala [TILE][TILE] ;
+   logic signed [DTYPEIN -1:0] c_localb [TILE][TILE] ;
+   logic signed [DTYPEOUT-1:0] c_localc [TILE][TILE] ;
    logic c_write_bram ;
    logic [$clog2(N_TILE)-1:0]c_cp_n ;
    logic [$clog2(M_TILE)-1:0] c_cp_m ;
@@ -156,8 +157,14 @@ module mul_accel
    );
 
 // Pipeline inside Load stage
-   always_ff @(posedge clk, negedge rst_n) begin
+   always_ff @(posedge clk) begin
       if(!rst_n) begin
+         for(int i=0 ; i<TILE ; i++) begin
+            for(int j=0 ; j<TILE ; j++) begin
+               l_locala[i][j] <= 'b0 ;
+               l_localb[i][j] <= 'b0 ;
+            end
+         end
          load_reg_tile_done <= 1'b0 ;
          row_index <= 'b0 ;
          load_local_valid <= 1'b0 ;
@@ -183,7 +190,7 @@ module mul_accel
    end
 
 // Pipeline between Load and Compute
-   always_ff @(posedge clk, negedge rst_n) begin
+   always_ff @(posedge clk) begin
       if(!rst_n) begin
          for(int i=0 ; i<TILE ; i++) begin
             for(int j=0 ; j<TILE ; j++) begin
@@ -194,6 +201,7 @@ module mul_accel
          c_write_bram <= 1'b0 ;
          c_cp_n <= 'b0 ;
          c_cp_m <= 'b0 ;
+         gemm_start <= 1'b0 ;
       end else begin
          if(pipeline_enable) begin
             for(int i=0 ; i<TILE ; i++) begin
@@ -212,7 +220,8 @@ module mul_accel
    end
 
    Gemm #(
-        .TILE(TILE)
+        .TILE(TILE),
+        .VERSION(1)
    ) gemm (
         .clk(clk),
         .rst_n(rst_n),
@@ -235,6 +244,7 @@ module mul_accel
          w_write_bram <= 1'b0 ;
          w_cp_n <= 'b0 ;
          w_cp_m <= 'b0 ;
+         wb_start <= 1'b0 ;
       end else begin
          if(pipeline_enable) begin
             for(int i=0 ; i<TILE ; i++) begin
@@ -255,7 +265,6 @@ module mul_accel
    Accumulate_control #(
       .C_DEPTH(C_DEPTH),
       .N_TILE(N_TILE),
-      .K_TILE(K_TILE),
       .M_TILE(M_TILE),
       .TILE(TILE)
    ) Accumulate (
